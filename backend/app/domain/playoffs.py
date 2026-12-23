@@ -24,33 +24,80 @@ def _stats(team, league) -> dict:
     }
 
 
-def _h2h(team1, team2, league) -> tuple[int, int]:
+def _team_id(team) -> int | None:
+    if team is None:
+        return None
+    if isinstance(team, int):
+        return team if team > 0 else None
+    return getattr(team, "team_id", None)
+
+
+def _record_result(score1, score2) -> tuple[int, int]:
+    if score1 is None or score2 is None:
+        return 0, 0
+    if score1 > score2:
+        return 1, 0
+    if score2 > score1:
+        return 0, 1
+    return 0, 0
+
+
+def _h2h_from_schedule(team1, team2, league) -> tuple[int, int] | None:
+    """Use the schedule already loaded with the league object. Avoids ESPN round trips."""
+    schedule = getattr(team1, "schedule", None)
+    scores1 = getattr(team1, "scores", None)
+    scores2 = getattr(team2, "scores", None)
+    if not schedule or scores1 is None or scores2 is None:
+        return None
+
     wins = losses = 0
+    last_week = min(league.current_week, len(schedule), len(scores1), len(scores2))
+    for idx in range(last_week):
+        if _team_id(schedule[idx]) != team2.team_id:
+            continue
+        won, lost = _record_result(scores1[idx], scores2[idx])
+        wins += won
+        losses += lost
+    return wins, losses
+
+
+def _box_scores_by_week(league) -> dict[int, list]:
+    cached: dict[int, list] = {}
     for week in range(1, league.current_week + 1):
         try:
-            matchups = league.box_scores(week)
+            cached[week] = league.box_scores(week)
         except Exception:
-            continue
+            cached[week] = []
+    return cached
+
+
+def _h2h_from_boxes(team1, team2, boxes_by_week: dict[int, list]) -> tuple[int, int]:
+    wins = losses = 0
+    for matchups in boxes_by_week.values():
         for matchup in matchups:
-            home, away = matchup.home_team, getattr(matchup, "away_team", None)
-            if away is None:
+            home_id = _team_id(matchup.home_team)
+            away_id = _team_id(getattr(matchup, "away_team", None))
+            if home_id is None or away_id is None:
                 continue
-            ids = {home.team_id, away.team_id}
+            ids = {home_id, away_id}
             if team1.team_id not in ids or team2.team_id not in ids:
                 continue
-            if matchup.home_score is None or matchup.away_score is None:
-                continue
-            if home.team_id == team1.team_id:
-                if matchup.home_score > matchup.away_score:
-                    wins += 1
-                elif matchup.away_score > matchup.home_score:
-                    losses += 1
+            home_score = getattr(matchup, "home_score", None)
+            away_score = getattr(matchup, "away_score", None)
+            if home_id == team1.team_id:
+                won, lost = _record_result(home_score, away_score)
             else:
-                if matchup.away_score > matchup.home_score:
-                    wins += 1
-                elif matchup.home_score > matchup.away_score:
-                    losses += 1
+                won, lost = _record_result(away_score, home_score)
+            wins += won
+            losses += lost
     return wins, losses
+
+
+def _h2h(team1, team2, league, boxes_by_week: dict[int, list] | None = None) -> tuple[int, int]:
+    scheduled = _h2h_from_schedule(team1, team2, league)
+    if scheduled is not None:
+        return scheduled
+    return _h2h_from_boxes(team1, team2, boxes_by_week or _box_scores_by_week(league))
 
 
 def build_playoffs(league, settings: Settings | None = None) -> PlayoffsResponse:
@@ -87,9 +134,11 @@ def build_playoffs(league, settings: Settings | None = None) -> PlayoffsResponse
         )
 
     h2h_rows: list[HeadToHead] = []
+    needs_boxes = any(not getattr(team, "schedule", None) for team in real_teams)
+    boxes_by_week = _box_scores_by_week(league) if needs_boxes else None
     for i, team1 in enumerate(real_teams):
         for team2 in real_teams[i + 1 :]:
-            wins, losses = _h2h(team1, team2, league)
+            wins, losses = _h2h(team1, team2, league, boxes_by_week)
             if wins + losses:
                 h2h_rows.append(HeadToHead(team1=team1.team_name, team2=team2.team_name, wins=wins, losses=losses))
 
